@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+fpr=EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796
+
+install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://dl.google.com/linux/linux_signing_key.pub -o /tmp/google.asc
+gpg --show-keys --with-colons /tmp/google.asc | grep -q "^fpr:::::::::${fpr}:"
+gpg --dearmor < /tmp/google.asc > /etc/apt/keyrings/google-chrome.gpg
+rm /tmp/google.asc
+
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" \
+  > /etc/apt/sources.list.d/google-chrome.list
+apt-get update
+apt-get install -y --no-install-recommends google-chrome-stable
