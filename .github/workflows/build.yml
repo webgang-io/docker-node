@@ -1,0 +1,167 @@
+name: build
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        type: boolean
+        required: true
+      all-majors:
+        type: boolean
+        required: true
+      no-cache:
+        type: boolean
+        default: false
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ${{ vars.DOCKERHUB_NAMESPACE || 'webgang' }}/node
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      majors: ${{ steps.plan.outputs.majors }}
+      platforms: ${{ steps.plan.outputs.platforms }}
+      latest: ${{ steps.plan.outputs.latest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          ALL_MAJORS: ${{ inputs.all-majors }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          jq -r --argjson all "$ALL_MAJORS" '"majors=" + (if $all then .node else [.latest] end | tojson), "latest=" + .latest' versions.json >> "$GITHUB_OUTPUT"
+          if [ "$PUBLISH" = true ]; then
+            echo 'platforms=["amd64","arm64"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'platforms=["amd64"]' >> "$GITHUB_OUTPUT"
+          fi
+
+  preflight:
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          missing=0
+          for name in DOCKERHUB_USERNAME DOCKERHUB_TOKEN; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error title=Secret not set::$name is empty. Add it under Settings > Secrets and variables > Actions."
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+  build:
+    needs: [plan, preflight]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') }}
+    runs-on: ${{ matrix.platform == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [slim, utils, playwright, chrome, dind]
+        node: ${{ fromJSON(needs.plan.outputs.majors) }}
+        platform: ${{ fromJSON(needs.plan.outputs.platforms) }}
+        exclude:
+          - variant: chrome
+            platform: arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.variant }}/Dockerfile
+          build-args: NODE_MAJOR=${{ matrix.node }}
+          load: true
+          pull: true
+          no-cache: ${{ inputs.no-cache }}
+          tags: local/${{ matrix.variant }}:${{ matrix.node }}
+          cache-from: type=gha,scope=${{ matrix.variant }}-${{ matrix.node }}-${{ matrix.platform }}
+          cache-to: type=gha,mode=min,scope=${{ matrix.variant }}-${{ matrix.node }}-${{ matrix.platform }}
+      - name: Smoke test
+        run: tests/smoke.sh local/${{ matrix.variant }}:${{ matrix.node }} ${{ matrix.variant }} ${{ matrix.node }}
+      - name: Log in to Docker Hub
+        if: inputs.publish
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Push by digest
+        id: push
+        if: inputs.publish
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.variant }}/Dockerfile
+          build-args: NODE_MAJOR=${{ matrix.node }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Export digest
+        if: inputs.publish
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+      - name: Upload digest
+        if: inputs.publish
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.variant }}-${{ matrix.node }}-${{ matrix.platform }}
+          path: /tmp/digests/*
+          retention-days: 1
+          if-no-files-found: error
+
+  merge:
+    if: inputs.publish
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [slim, utils, playwright, chrome, dind]
+        node: ${{ fromJSON(needs.plan.outputs.majors) }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/digests
+          pattern: digests-${{ matrix.variant }}-${{ matrix.node }}-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=${{ matrix.node }}-${{ matrix.variant }}
+            type=raw,value=${{ matrix.node }}-${{ matrix.variant }}-{{date 'YYYYMMDD'}}
+            type=ref,event=tag,prefix=${{ matrix.node }}-${{ matrix.variant }}-
+            type=raw,value=${{ matrix.variant }},enable=${{ matrix.node == needs.plan.outputs.latest }}
+            type=raw,value=latest,enable=${{ matrix.node == needs.plan.outputs.latest && matrix.variant == 'slim' }}
+      - name: Create manifest
+        working-directory: /tmp/digests
+        run: |
+          mapfile -t tags < <(jq -r '.tags[] | "-t", .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          refs=()
+          for digest in *; do refs+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create "${tags[@]}" "${refs[@]}"

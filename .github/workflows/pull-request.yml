@@ -1,0 +1,17 @@
+name: pull request
+
+on:
+  pull_request:
+    paths-ignore:
+      - "**.md"
+      - LICENSE
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      publish: false
+      all-majors: false
